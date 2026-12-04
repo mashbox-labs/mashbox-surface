@@ -142,7 +142,20 @@ async fn send_with_redirects(
             .request(current_method.clone(), current_url.clone())
             .headers(header_map.clone());
         if let Some(ref json_body) = current_body {
-            req = req.json(json_body);
+            match json_body {
+                Value::String(raw_str) => {
+                    if !header_map.contains_key(reqwest::header::CONTENT_TYPE) {
+                        let trimmed = raw_str.trim_start();
+                        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                            req = req.header(reqwest::header::CONTENT_TYPE, "application/json");
+                        }
+                    }
+                    req = req.body(raw_str.clone());
+                }
+                other => {
+                    req = req.json(other);
+                }
+            }
         }
 
         let resp = req.send().await.map_err(|e| {
