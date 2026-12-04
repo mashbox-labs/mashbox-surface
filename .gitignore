@@ -1,0 +1,7 @@
+/target
+**/*.mbxsurface.db
+**/*.mbxsurface.db-wal
+**/*.mbxsurface.db-shm
+*.pyc
+__pycache__/
+.DS_Store

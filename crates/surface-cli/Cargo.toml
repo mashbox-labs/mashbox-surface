@@ -1,0 +1,22 @@
+[package]
+name = "surface-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mashbox-surface"
+path = "src/main.rs"
+
+[dependencies]
+surface-core.workspace = true
+surface-ast.workspace = true
+surface-probe.workspace = true
+surface-diff.workspace = true
+surface-store.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+glob.workspace = true
