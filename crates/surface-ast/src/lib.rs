@@ -13,7 +13,7 @@ use oxc_ast::ast::{
     ObjectProperty, ObjectPropertyKind, Program, PropertyKey, Statement, TemplateLiteral,
 };
 use oxc_parser::Parser;
-use oxc_span::SourceType;
+use oxc_span::{SourceType, Span};
 use regex::Regex;
 use serde_json::{Map, Value};
 use surface_core::{
@@ -46,7 +46,7 @@ pub fn analyze_paths(paths: &[PathBuf]) -> Result<BundleSurface> {
         });
 
         let source_text = String::from_utf8_lossy(&bytes);
-        let mut ctx = FileAnalysis::new(source_file, original_source);
+        let mut ctx = FileAnalysis::new(source_file, original_source, &source_text);
 
         let source_type = source_type_for_path(&file_path);
         let allocator = Allocator::default();
@@ -153,6 +153,14 @@ pub fn generate_draft_plan(
             url,
             headers,
             body,
+            body_raw: None,
+            body_json: None,
+            body_file: None,
+            multipart: Vec::new(),
+            extract: BTreeMap::new(),
+            steps: Vec::new(),
+            variants: false,
+            swap_refs: false,
             profiles: profiles.to_vec(),
             expect_status: BTreeMap::new(),
         });
@@ -234,20 +242,22 @@ fn inspect_sourcemap(path: &Path) -> (bool, Option<String>) {
     (true, original_source)
 }
 
-struct FileAnalysis {
+struct FileAnalysis<'a> {
     source_file: String,
     original_source: Option<String>,
+    source_text: &'a str,
     endpoints: Vec<DiscoveredEndpoint>,
     urls: BTreeSet<String>,
     auth_header_names: BTreeSet<String>,
     remote_chunks: BTreeSet<String>,
 }
 
-impl FileAnalysis {
-    fn new(source_file: String, original_source: Option<String>) -> Self {
+impl<'a> FileAnalysis<'a> {
+    fn new(source_file: String, original_source: Option<String>, source_text: &'a str) -> Self {
         Self {
             source_file,
             original_source,
+            source_text,
             endpoints: Vec::new(),
             urls: BTreeSet::new(),
             auth_header_names: BTreeSet::new(),
@@ -255,6 +265,31 @@ impl FileAnalysis {
         }
     }
 
+    fn snippet_from_span(&self, span: Span) -> Option<String> {
+        self.snippet_from_range(span.start as usize, span.end as usize)
+    }
+
+    fn snippet_from_range(&self, start: usize, end: usize) -> Option<String> {
+        if start >= end || end > self.source_text.len() {
+            return None;
+        }
+        if !self.source_text.is_char_boundary(start) || !self.source_text.is_char_boundary(end) {
+            return None;
+        }
+        let raw = &self.source_text[start..end];
+        let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            return None;
+        }
+        if collapsed.chars().count() <= 120 {
+            Some(collapsed)
+        } else {
+            let truncated: String = collapsed.chars().take(117).collect();
+            Some(format!("{truncated}..."))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn record_endpoint(
         &mut self,
         path: String,
@@ -263,9 +298,10 @@ impl FileAnalysis {
         operation_name: Option<String>,
         body_keys: Vec<String>,
         auth_headers: Vec<String>,
+        call_site: Option<String>,
         confidence: &str,
     ) {
-        let path = path.trim().to_string();
+        let path = normalize_endpoint_path(&path);
         if path.is_empty() {
             return;
         }
@@ -284,11 +320,12 @@ impl FileAnalysis {
             auth_headers,
             source_file: self.source_file.clone(),
             original_source: self.original_source.clone(),
+            call_site,
             confidence: confidence.to_string(),
         });
     }
 
-    fn inspect_string(&mut self, value: &str, confidence: &str) {
+    fn inspect_string(&mut self, value: &str, confidence: &str, span: Option<Span>) {
         let trimmed = value.trim();
         if trimmed.is_empty() {
             return;
@@ -302,6 +339,8 @@ impl FileAnalysis {
             self.auth_header_names.insert(trimmed.to_string());
         }
 
+        let call_site = span.and_then(|s| self.snippet_from_span(s));
+
         if let Some(op) = extract_graphql_operation(trimmed) {
             self.record_endpoint(
                 "/graphql".to_string(),
@@ -310,6 +349,7 @@ impl FileAnalysis {
                 Some(op),
                 Vec::new(),
                 Vec::new(),
+                call_site.clone(),
                 confidence,
             );
         }
@@ -325,6 +365,7 @@ impl FileAnalysis {
                     None,
                     Vec::new(),
                     Vec::new(),
+                    call_site,
                     confidence,
                 );
             }
@@ -340,6 +381,7 @@ impl FileAnalysis {
                 None,
                 Vec::new(),
                 Vec::new(),
+                call_site,
                 confidence,
             );
         }
@@ -370,6 +412,7 @@ impl FileAnalysis {
 
         let kind = classify_kind(&url, operation_name.as_deref());
         let confidence = if is_template { "template" } else { "ast" };
+        let call_site = self.snippet_from_span(call.span);
         self.record_endpoint(
             url,
             method,
@@ -377,6 +420,7 @@ impl FileAnalysis {
             operation_name,
             body_keys,
             auth_headers,
+            call_site,
             confidence,
         );
     }
@@ -385,7 +429,7 @@ impl FileAnalysis {
         let lower = method_name.to_ascii_lowercase();
         if client == "axios" && lower == "request" {
             if let Some(Argument::ObjectExpression(cfg)) = call.arguments.first() {
-                self.handle_axios_config_call(cfg);
+                self.handle_axios_config_call(cfg, Some(call.span));
             }
             return;
         }
@@ -435,6 +479,7 @@ impl FileAnalysis {
 
         let kind = classify_kind(&url, operation_name.as_deref());
         let confidence = if is_template { "template" } else { "ast" };
+        let call_site = self.snippet_from_span(call.span);
         self.record_endpoint(
             url,
             http_method,
@@ -442,17 +487,19 @@ impl FileAnalysis {
             operation_name,
             body_keys,
             auth_headers,
+            call_site,
             confidence,
         );
     }
 
-    fn handle_axios_config_call(&mut self, cfg: &ObjectExpression<'_>) {
+    fn handle_axios_config_call(&mut self, cfg: &ObjectExpression<'_>, outer_span: Option<Span>) {
         let mut url = None;
         let mut is_template = false;
-        let mut method = "GET".to_string();
+        let mut method = None;
         let mut body_keys = Vec::new();
         let mut auth_headers = Vec::new();
         let mut operation_name = None;
+        let mut has_request_hint = false;
 
         for prop in &cfg.properties {
             let ObjectPropertyKind::ObjectProperty(p) = prop else {
@@ -470,13 +517,16 @@ impl FileAnalysis {
                 }
                 "method" => {
                     if let Some(m) = extract_static_string(&p.value) {
-                        method = m.to_ascii_uppercase();
+                        method = Some(m.to_ascii_uppercase());
+                        has_request_hint = true;
                     }
                 }
                 "data" | "body" | "json" => {
+                    has_request_hint = true;
                     extract_body_info_from_expr(&p.value, &mut body_keys, &mut operation_name);
                 }
                 "headers" => {
+                    has_request_hint = true;
                     if let Expression::ObjectExpression(h_obj) = &p.value {
                         collect_auth_headers_from_object(h_obj, &mut auth_headers);
                     }
@@ -486,8 +536,13 @@ impl FileAnalysis {
         }
 
         if let Some(url) = url {
+            if outer_span.is_none() && !has_request_hint && !looks_like_api_path(&url) && !is_full_url(&url) {
+                return;
+            }
+            let method = method.unwrap_or_else(|| "GET".to_string());
             let kind = classify_kind(&url, operation_name.as_deref());
             let confidence = if is_template { "template" } else { "ast" };
+            let call_site = self.snippet_from_span(outer_span.unwrap_or(cfg.span));
             self.record_endpoint(
                 url,
                 method,
@@ -495,6 +550,7 @@ impl FileAnalysis {
                 operation_name,
                 body_keys,
                 auth_headers,
+                call_site,
                 confidence,
             );
         }
@@ -549,6 +605,9 @@ impl FileAnalysis {
             let raw = cap[1].to_string();
             let resolved = resolve_template_string_fallback(&raw);
             let kind = classify_kind(&resolved, None);
+            let call_site = cap
+                .get(0)
+                .and_then(|m| self.snippet_from_range(m.start(), m.end()));
             self.record_endpoint(
                 resolved,
                 "GET".into(),
@@ -556,6 +615,7 @@ impl FileAnalysis {
                 None,
                 Vec::new(),
                 Vec::new(),
+                call_site,
                 "regex",
             );
         }
@@ -570,6 +630,9 @@ impl FileAnalysis {
             let method = cap[1].to_ascii_uppercase();
             let resolved = resolve_template_string_fallback(&cap[2]);
             let kind = classify_kind(&resolved, None);
+            let call_site = cap
+                .get(0)
+                .and_then(|m| self.snippet_from_range(m.start(), m.end()));
             self.record_endpoint(
                 resolved,
                 method,
@@ -577,6 +640,7 @@ impl FileAnalysis {
                 None,
                 Vec::new(),
                 Vec::new(),
+                call_site,
                 "regex",
             );
         }
@@ -589,11 +653,14 @@ impl FileAnalysis {
         }
 
         let path_re = PATH_RE.get_or_init(|| {
-            Regex::new(r#"["'`](/+(?:api|v[0-9]+|graphql|rpc|auth|oauth|admin|internal)/[A-Za-z0-9._~:/{}$-]*)["'`]"#).unwrap()
+            Regex::new(r#"["'`](/+(?:api|v[0-9]+|graphql|rpc|auth|oauth|admin|internal)/[A-Za-z0-9._~:/{}$-]*|(?:api|v[0-9]+|rpc|auth|oauth|admin|internal)/[A-Za-z0-9._~:/{}$-]+|graphql(?:/[A-Za-z0-9._~:/{}$-]*)?)["'`]"#).unwrap()
         });
         for cap in path_re.captures_iter(source) {
             let resolved = resolve_template_string_fallback(&cap[1]);
             let kind = classify_kind(&resolved, None);
+            let call_site = cap
+                .get(0)
+                .and_then(|m| self.snippet_from_range(m.start(), m.end()));
             self.record_endpoint(
                 resolved,
                 "GET".into(),
@@ -601,6 +668,7 @@ impl FileAnalysis {
                 None,
                 Vec::new(),
                 Vec::new(),
+                call_site,
                 "regex",
             );
         }
@@ -609,6 +677,9 @@ impl FileAnalysis {
             Regex::new(r#"\b(?:query|mutation|subscription)\s+([A-Za-z_][A-Za-z0-9_]*)"#).unwrap()
         });
         for cap in gql_re.captures_iter(source) {
+            let call_site = cap
+                .get(0)
+                .and_then(|m| self.snippet_from_range(m.start(), m.end()));
             self.record_endpoint(
                 "/graphql".into(),
                 "POST".into(),
@@ -616,6 +687,7 @@ impl FileAnalysis {
                 Some(cap[1].to_string()),
                 Vec::new(),
                 Vec::new(),
+                call_site,
                 "regex",
             );
         }
@@ -630,7 +702,7 @@ impl FileAnalysis {
     }
 }
 
-impl FileAnalysis {
+impl<'a> FileAnalysis<'a> {
     fn walk_program(&mut self, program: &Program<'_>) {
         for stmt in &program.body {
             self.walk_statement(stmt);
@@ -820,12 +892,12 @@ impl FileAnalysis {
     fn walk_expression(&mut self, expr: &Expression<'_>) {
         match expr {
             Expression::StringLiteral(s) => {
-                self.inspect_string(s.value.as_str(), "ast");
+                self.inspect_string(s.value.as_str(), "ast", Some(s.span));
             }
             Expression::TemplateLiteral(t) => {
                 let (resolved, has_expr) = resolve_template_literal(t);
                 let confidence = if has_expr { "template" } else { "ast" };
-                self.inspect_string(&resolved, confidence);
+                self.inspect_string(&resolved, confidence, Some(t.span));
                 for sub in &t.expressions {
                     self.walk_expression(sub);
                 }
@@ -834,7 +906,7 @@ impl FileAnalysis {
                 self.walk_expression(&t.tag);
                 let (resolved, has_expr) = resolve_template_literal(&t.quasi);
                 let confidence = if has_expr { "template" } else { "ast" };
-                self.inspect_string(&resolved, confidence);
+                self.inspect_string(&resolved, confidence, Some(t.span));
                 for sub in &t.quasi.expressions {
                     self.walk_expression(sub);
                 }
@@ -857,6 +929,7 @@ impl FileAnalysis {
                 }
             }
             Expression::ObjectExpression(obj) => {
+                self.handle_axios_config_call(obj, None);
                 for prop in &obj.properties {
                     match prop {
                         ObjectPropertyKind::ObjectProperty(p) => self.walk_object_property(p),
@@ -898,6 +971,12 @@ impl FileAnalysis {
             Expression::ParenthesizedExpression(p) => self.walk_expression(&p.expression),
             Expression::UnaryExpression(u) => self.walk_expression(&u.argument),
             Expression::BinaryExpression(b) => {
+                if b.operator == BinaryOperator::Addition {
+                    if let Some((url, is_template)) = extract_url_from_binary(b) {
+                        let confidence = if is_template { "template" } else { "ast" };
+                        self.inspect_string(&url, confidence, Some(b.span));
+                    }
+                }
                 self.walk_expression(&b.left);
                 self.walk_expression(&b.right);
             }
@@ -952,6 +1031,7 @@ impl FileAnalysis {
             if key == "operationName" {
                 if let Some(op) = extract_static_string(&prop.value) {
                     if !op.trim().is_empty() {
+                        let call_site = self.snippet_from_span(prop.span);
                         self.record_endpoint(
                             "/graphql".to_string(),
                             "POST".to_string(),
@@ -959,6 +1039,7 @@ impl FileAnalysis {
                             Some(op),
                             Vec::new(),
                             Vec::new(),
+                            call_site,
                             "ast",
                         );
                     }
@@ -974,9 +1055,9 @@ impl FileAnalysis {
                 let name = ident.name.as_str();
                 if name == "fetch" {
                     self.handle_fetch_call(it);
-                } else if name == "axios" {
+                } else if name == "axios" || name == "$http" || name == "http" {
                     if let Some(Argument::ObjectExpression(cfg)) = it.arguments.first() {
-                        self.handle_axios_config_call(cfg);
+                        self.handle_axios_config_call(cfg, Some(it.span));
                     }
                 }
             }
@@ -1017,8 +1098,17 @@ fn extract_url_from_binary(bin: &BinaryExpression<'_>) -> Option<(String, bool)>
     let right = extract_url_from_expr(&bin.right);
     match (left, right) {
         (Some((l, lt)), Some((r, rt))) => Some((format!("{l}{r}"), lt || rt)),
-        (None, Some((r, rt))) if r.starts_with('/') => Some((r, true || rt)),
-        (Some((l, lt)), None) => Some((format!("{l}:param"), true || lt)),
+        (None, Some((r, _rt))) => {
+            if r.starts_with('/') || looks_like_api_path(&r) {
+                Some((normalize_endpoint_path(&r), true))
+            } else {
+                None
+            }
+        }
+        (Some((l, _lt)), None) => {
+            let param = template_expr_name(&bin.right);
+            Some((format!("{l}:{param}"), true))
+        }
         _ => None,
     }
 }
@@ -1231,11 +1321,23 @@ fn looks_like_api_path(s: &str) -> bool {
     static API_PATH_RE: OnceLock<Regex> = OnceLock::new();
     let re = API_PATH_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)^(?:/(?:api|v[0-9]+|graphql|gql|rpc|jsonrpc|auth|oauth|oauth2|admin|internal|rest|trpc)(?:/|$)|https?://[^/\s]+/(?:api|v[0-9]+|graphql|rpc|auth|oauth|admin|internal)(?:/|$))",
+            r"(?i)^(?:/(?:api|v[0-9]+|graphql|gql|rpc|jsonrpc|auth|oauth|oauth2|admin|internal|rest|trpc)(?:/|$)|(?:api|v[0-9]+|gql|rpc|jsonrpc|auth|oauth|oauth2|admin|internal|rest|trpc)/[^\s]+|graphql(?:/[^\s]*)?|https?://[^/\s]+/(?:api|v[0-9]+|graphql|rpc|auth|oauth|admin|internal)(?:/|$))",
         )
         .unwrap()
     });
     re.is_match(s)
+}
+
+fn normalize_endpoint_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if is_full_url(trimmed) || trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    }
 }
 
 fn is_auth_header_name(s: &str) -> bool {
@@ -1259,11 +1361,23 @@ fn is_remote_chunk(s: &str) -> bool {
 
 fn classify_kind(path: &str, operation_name: Option<&str>) -> &'static str {
     let lower = path.to_ascii_lowercase();
-    if operation_name.is_some() || lower.contains("graphql") || lower.contains("/gql") {
+    if operation_name.is_some()
+        || lower == "graphql"
+        || lower.starts_with("graphql/")
+        || lower.contains("/graphql")
+        || lower.contains("/gql")
+        || lower.starts_with("gql/")
+    {
         "graphql"
     } else if lower.starts_with("ws://") || lower.starts_with("wss://") {
         "ws"
-    } else if lower.contains("/rpc") || lower.contains("/jsonrpc") || lower.contains("/trpc") {
+    } else if lower.starts_with("rpc/")
+        || lower.contains("/rpc")
+        || lower.starts_with("jsonrpc/")
+        || lower.contains("/jsonrpc")
+        || lower.starts_with("trpc/")
+        || lower.contains("/trpc")
+    {
         "rpc"
     } else if lower.starts_with('/') || looks_like_api_path(&lower) {
         "rest"
@@ -1330,9 +1444,15 @@ fn deduplicate_endpoints(endpoints: Vec<DiscoveredEndpoint>) -> Vec<DiscoveredEn
                 }
                 if existing.confidence == "regex" && ep.confidence != "regex" {
                     existing.confidence = ep.confidence.clone();
+                    if ep.call_site.is_some() {
+                        existing.call_site = ep.call_site.clone();
+                    }
                 }
                 if existing.original_source.is_none() && ep.original_source.is_some() {
                     existing.original_source = ep.original_source.clone();
+                }
+                if existing.call_site.is_none() && ep.call_site.is_some() {
+                    existing.call_site = ep.call_site.clone();
                 }
             })
             .or_insert(ep);
@@ -1560,6 +1680,139 @@ mod tests {
         let body = post_case.body.as_ref().expect("expected POST body");
         assert!(body.get("sku").is_some());
         assert!(body.get("qty").is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_relative_paths_without_leading_slash() {
+        let dir = temp_dir("relative_paths");
+        let file = dir.join("factory.js");
+        fs::write(
+            &file,
+            r#"
+            const p1 = "api/code/codeRequest/findByToken";
+            const p2 = "v1/users/list";
+            const p3 = "graphql";
+            const p4 = "rpc/orders.get";
+            const p5 = "auth/session/refresh";
+            "#,
+        )
+        .unwrap();
+
+        let surface = analyze_paths(&[file]).unwrap();
+        assert!(surface
+            .endpoints
+            .iter()
+            .any(|e| e.path == "/api/code/codeRequest/findByToken" && e.kind == "rest"));
+        assert!(surface
+            .endpoints
+            .iter()
+            .any(|e| e.path == "/v1/users/list" && e.kind == "rest"));
+        assert!(surface
+            .endpoints
+            .iter()
+            .any(|e| e.path == "/graphql" && e.kind == "graphql"));
+        assert!(surface
+            .endpoints
+            .iter()
+            .any(|e| e.path == "/rpc/orders.get" && e.kind == "rpc"));
+        assert!(surface
+            .endpoints
+            .iter()
+            .any(|e| e.path == "/auth/session/refresh" && e.kind == "rest"));
+
+        let plan = generate_draft_plan(&surface, "https://app.example.com", &["anon".into()]);
+        assert!(plan
+            .cases
+            .iter()
+            .any(|c| c.url == "https://app.example.com/api/code/codeRequest/findByToken"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_base_variable_string_concatenation() {
+        let dir = temp_dir("base_concat");
+        let file = dir.join("concat.js");
+        fs::write(
+            &file,
+            r#"
+            function createOrder(payload) {
+                return fetch(API_BASE + "api/orders/create", {
+                    method: "POST",
+                    body: JSON.stringify(payload)
+                });
+            }
+            const itemUrl = baseUrl + "/v2/items/" + itemId;
+            "#,
+        )
+        .unwrap();
+
+        let surface = analyze_paths(&[file]).unwrap();
+        let create = surface
+            .endpoints
+            .iter()
+            .find(|e| e.path == "/api/orders/create" && e.method == "POST")
+            .expect("expected POST /api/orders/create from API_BASE + string");
+        assert_eq!(create.confidence, "template");
+        assert!(create.call_site.as_deref().unwrap_or("").contains("API_BASE"));
+
+        let item = surface
+            .endpoints
+            .iter()
+            .find(|e| e.path == "/v2/items/:itemId")
+            .expect("expected /v2/items/:itemId from baseUrl + string + var");
+        assert_eq!(item.confidence, "template");
+        assert!(item.call_site.is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn infers_method_body_keys_and_call_site_from_generic_config_object() {
+        let dir = temp_dir("generic_config");
+        let file = dir.join("angular_factory.js");
+        fs::write(
+            &file,
+            r#"
+            function findByToken(token, userName) {
+                return $http({
+                    method: "POST",
+                    url: "api/code/findByToken",
+                    data: { token, userName }
+                });
+            }
+            const wrapperConfig = {
+                method: "POST",
+                url: "api/profile/update",
+                body: { displayName: "x", email: "y" }
+            };
+            "#,
+        )
+        .unwrap();
+
+        let surface = analyze_paths(&[file]).unwrap();
+        let ep = surface
+            .endpoints
+            .iter()
+            .find(|e| e.path == "/api/code/findByToken" && e.method == "POST")
+            .expect("expected POST /api/code/findByToken from $http config object");
+        assert!(ep.body_keys.contains(&"token".to_string()));
+        assert!(ep.body_keys.contains(&"userName".to_string()));
+        let call_site = ep.call_site.as_deref().expect("expected non-empty call_site");
+        assert!(!call_site.is_empty());
+        assert!(call_site.len() <= 120);
+        assert!(call_site.contains("api/code/findByToken"));
+
+        let ep2 = surface
+            .endpoints
+            .iter()
+            .find(|e| e.path == "/api/profile/update" && e.method == "POST")
+            .expect("expected POST /api/profile/update from generic config object");
+        assert!(ep2.body_keys.contains(&"displayName".to_string()));
+        assert!(ep2.body_keys.contains(&"email".to_string()));
+        assert!(ep2.call_site.as_deref().map(|s| !s.is_empty()).unwrap_or(false));
 
         let _ = fs::remove_dir_all(&dir);
     }

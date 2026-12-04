@@ -252,6 +252,8 @@ pub struct DiscoveredEndpoint {
     #[serde(default)]
     pub original_source: Option<String>,
     #[serde(default)]
+    pub call_site: Option<String>,
+    #[serde(default)]
     pub confidence: String, // "ast" | "template" | "regex"
 }
 
@@ -291,6 +293,19 @@ pub struct SeedStep {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultipartPart {
+    pub name: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub content_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanCase {
     pub name: String,
     #[serde(default = "default_get")]
@@ -301,9 +316,68 @@ pub struct PlanCase {
     #[serde(default)]
     pub body: Option<serde_json::Value>,
     #[serde(default)]
+    pub body_raw: Option<String>,
+    #[serde(default)]
+    pub body_json: Option<serde_json::Value>,
+    #[serde(default)]
+    pub body_file: Option<String>,
+    #[serde(default)]
+    pub multipart: Vec<MultipartPart>,
+    #[serde(default)]
+    pub extract: BTreeMap<String, String>,
+    #[serde(default)]
+    pub steps: Vec<PlanCase>,
+    #[serde(default)]
+    pub variants: bool,
+    #[serde(default)]
+    pub swap_refs: bool,
+    #[serde(default)]
     pub profiles: Vec<String>,
     #[serde(default)]
     pub expect_status: BTreeMap<String, u16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnumGroup {
+    pub status: u16,
+    pub body_bytes: usize,
+    pub content_type: String,
+    pub count: usize,
+    pub sample_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnumReport {
+    pub base_url: String,
+    pub total_requests: usize,
+    pub groups: Vec<EnumGroup>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiffThresholds {
+    #[serde(default = "default_len_delta")]
+    pub body_length_delta: usize,
+    #[serde(default = "default_timing_delta")]
+    pub timing_delta_ms: u64,
+    #[serde(default)]
+    pub volatile_fields: Vec<String>,
+}
+
+fn default_len_delta() -> usize {
+    64
+}
+fn default_timing_delta() -> u64 {
+    500
+}
+
+impl Default for DiffThresholds {
+    fn default() -> Self {
+        Self {
+            body_length_delta: default_len_delta(),
+            timing_delta_ms: default_timing_delta(),
+            volatile_fields: Vec::new(),
+        }
+    }
 }
 
 fn default_get() -> String {

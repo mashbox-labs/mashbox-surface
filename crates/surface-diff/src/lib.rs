@@ -5,8 +5,11 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
-use surface_core::{AuthVerdict, BundleSurface, DiscoveredEndpoint, MatrixFinding, ProbeResult, ReconcileReport};
+use serde_json::{json, Map, Value};
+use surface_core::{
+    AuthVerdict, BundleSurface, DiffThresholds, DiscoveredEndpoint, EnumReport, MatrixFinding,
+    ProbeResult, ReconcileReport,
+};
 
 const VOLATILE_KEYS: &[&str] = &[
     "timestamp",
@@ -34,24 +37,35 @@ fn iso8601_regex() -> &'static Regex {
     })
 }
 
-fn is_volatile_key(key: &str) -> bool {
+fn is_volatile_key(key: &str, extra_volatile: &[String]) -> bool {
     VOLATILE_KEYS.iter().any(|vk| vk.eq_ignore_ascii_case(key))
+        || extra_volatile
+            .iter()
+            .any(|vk| vk.eq_ignore_ascii_case(key))
 }
 
-/// Recursively strips volatile keys and replaces UUID / ISO-8601 values so diffs are noise-immune.
-pub fn normalize_json(val: &Value) -> Value {
+/// Recursively strips default + `extra_volatile` keys, sorts object keys canonically,
+/// and replaces UUID / ISO-8601 values so diffs are noise-immune.
+pub fn normalize_json_with(val: &Value, extra_volatile: &[String]) -> Value {
     match val {
         Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by_key(|(k, _)| *k);
             let mut out = Map::new();
-            for (k, v) in map {
-                if is_volatile_key(k) {
+            for (k, v) in entries {
+                if is_volatile_key(k, extra_volatile) {
                     continue;
                 }
-                out.insert(k.clone(), normalize_json(v));
+                out.insert(k.clone(), normalize_json_with(v, extra_volatile));
             }
             Value::Object(out)
         }
-        Value::Array(items) => Value::Array(items.iter().map(normalize_json).collect()),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| normalize_json_with(item, extra_volatile))
+                .collect(),
+        ),
         Value::String(s) => {
             let s1 = uuid_regex().replace_all(s, "<UUID>");
             let s2 = iso8601_regex().replace_all(&s1, "<ISO8601>");
@@ -59,6 +73,76 @@ pub fn normalize_json(val: &Value) -> Value {
         }
         other => other.clone(),
     }
+}
+
+/// Recursively strips volatile keys and replaces UUID / ISO-8601 values so diffs are noise-immune.
+pub fn normalize_json(val: &Value) -> Value {
+    normalize_json_with(val, &[])
+}
+
+fn extract_normalized_json_with(res: &ProbeResult, extra_volatile: &[String]) -> Option<Value> {
+    if let Some(ref v) = res.body_json {
+        return Some(normalize_json_with(v, extra_volatile));
+    }
+    if !res.body_preview.trim().is_empty() {
+        if let Ok(parsed) = serde_json::from_str::<Value>(&res.body_preview) {
+            return Some(normalize_json_with(&parsed, extra_volatile));
+        }
+    }
+    None
+}
+
+/// Compares two probe responses using status delta, canonical JSON diff (with `thresholds.volatile_fields`),
+/// `body_length_delta`, and `timing_delta_ms`. Returns `(is_different, reason)`.
+pub fn is_response_different(
+    baseline: &ProbeResult,
+    compared: &ProbeResult,
+    thresholds: &DiffThresholds,
+) -> (bool, String) {
+    if baseline.status != compared.status {
+        return (
+            true,
+            format!("status delta: {} -> {}", baseline.status, compared.status),
+        );
+    }
+
+    let base_json = extract_normalized_json_with(baseline, &thresholds.volatile_fields);
+    let comp_json = extract_normalized_json_with(compared, &thresholds.volatile_fields);
+    match (&base_json, &comp_json) {
+        (Some(bj), Some(cj)) => {
+            if bj != cj {
+                return (true, "canonical JSON payload differs".to_string());
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return (true, "response JSON presence differs".to_string());
+        }
+        (None, None) => {}
+    }
+
+    let len_delta = baseline.body_bytes.abs_diff(compared.body_bytes);
+    if len_delta > thresholds.body_length_delta {
+        return (
+            true,
+            format!(
+                "body length delta {} bytes exceeds threshold {}",
+                len_delta, thresholds.body_length_delta
+            ),
+        );
+    }
+
+    let time_delta = baseline.elapsed_ms.abs_diff(compared.elapsed_ms);
+    if time_delta > thresholds.timing_delta_ms {
+        return (
+            true,
+            format!(
+                "timing delta {}ms exceeds threshold {}ms",
+                time_delta, thresholds.timing_delta_ms
+            ),
+        );
+    }
+
+    (false, "responses match within thresholds".to_string())
 }
 
 fn collect_keys(val: &Value, prefix: &str, out: &mut BTreeSet<String>) {
@@ -578,6 +662,122 @@ pub fn format_markdown_summary(
     out
 }
 
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Emits a clean, ready-to-run `curl` command with no secrets.
+/// Includes a placeholder `-H "Authorization: Bearer <TOKEN>"` when `profile` is not anonymous.
+pub fn export_curl(result: &ProbeResult) -> String {
+    let method = if result.method.trim().is_empty() {
+        "GET".to_string()
+    } else {
+        result.method.trim().to_ascii_uppercase()
+    };
+    let mut parts = vec!["curl".to_string(), "-sS".to_string(), "-X".to_string(), method];
+    if !is_anon_profile(&result.profile) {
+        parts.push("-H".to_string());
+        parts.push("\"Authorization: Bearer <TOKEN>\"".to_string());
+    }
+    parts.push(shell_single_quote(&result.url));
+    parts.join(" ")
+}
+
+/// Emits a valid HAR 1.2 JSON object for a slice of `ProbeResult`s.
+pub fn export_har(results: &[ProbeResult]) -> Value {
+    let entries: Vec<Value> = results
+        .iter()
+        .map(|r| {
+            let mut resp_headers = Vec::new();
+            if !r.content_type.is_empty() {
+                resp_headers.push(json!({
+                    "name": "content-type",
+                    "value": r.content_type,
+                }));
+            }
+            let redirect_url = r
+                .redirects
+                .last()
+                .map(|h| h.location.clone())
+                .unwrap_or_default();
+
+            json!({
+                "startedDateTime": "1970-01-01T00:00:00Z",
+                "time": r.elapsed_ms,
+                "request": {
+                    "method": r.method,
+                    "url": r.url,
+                    "httpVersion": "HTTP/1.1",
+                    "cookies": [],
+                    "headers": [],
+                    "queryString": [],
+                    "headersSize": -1,
+                    "bodySize": -1
+                },
+                "response": {
+                    "status": r.status,
+                    "statusText": "",
+                    "httpVersion": "HTTP/1.1",
+                    "cookies": [],
+                    "headers": resp_headers,
+                    "content": {
+                        "size": r.body_bytes,
+                        "mimeType": r.content_type,
+                        "text": r.body_preview
+                    },
+                    "redirectURL": redirect_url,
+                    "headersSize": -1,
+                    "bodySize": r.body_bytes
+                },
+                "cache": {},
+                "timings": {
+                    "send": 0,
+                    "wait": r.elapsed_ms,
+                    "receive": 0
+                },
+                "_caseName": r.case_name,
+                "_profile": r.profile
+            })
+        })
+        .collect();
+
+    json!({
+        "log": {
+            "version": "1.2",
+            "creator": {
+                "name": "mashbox-surface",
+                "version": env!("CARGO_PKG_VERSION")
+            },
+            "entries": entries
+        }
+    })
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
+}
+
+/// Emits CSV for an `EnumReport` with columns: `status,body_bytes,content_type,count,sample_paths`.
+pub fn format_enum_csv(report: &EnumReport) -> String {
+    let mut out = String::from("status,body_bytes,content_type,count,sample_paths\n");
+    for g in &report.groups {
+        let samples = g.sample_paths.join("; ");
+        out.push_str(&format!(
+            "{},{},{},{},{}\n",
+            g.status,
+            g.body_bytes,
+            csv_escape(&g.content_type),
+            g.count,
+            csv_escape(&samples),
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -621,6 +821,7 @@ mod tests {
             auth_headers: Vec::new(),
             source_file: "app.js".to_string(),
             original_source: None,
+            call_site: None,
             confidence: "ast".to_string(),
         }
     }
@@ -784,5 +985,153 @@ mod tests {
         assert!(md.contains("GET /v1/new"));
         assert!(md.contains("X-Custom-Auth"));
         assert!(md.contains("/v1/shadow"));
+    }
+
+    #[test]
+    fn normalizes_json_with_extra_volatile_and_sorted_keys() {
+        let input = json!({
+            "z_field": 1,
+            "a_field": 2,
+            "session_nonce": "abc",
+            "timestamp": 12345,
+            "nested": {
+                "b": "x",
+                "a": "y",
+                "custom_ephemeral": "drop-me"
+            }
+        });
+        let extra = vec!["session_nonce".to_string(), "CUSTOM_EPHEMERAL".to_string()];
+        let norm = normalize_json_with(&input, &extra);
+        assert_eq!(
+            norm,
+            json!({
+                "a_field": 2,
+                "nested": {
+                    "a": "y",
+                    "b": "x"
+                },
+                "z_field": 1
+            })
+        );
+        let keys: Vec<&String> = norm.as_object().unwrap().keys().collect();
+        assert_eq!(keys, vec!["a_field", "nested", "z_field"]);
+    }
+
+    #[test]
+    fn detects_response_differences_with_thresholds() {
+        let thresholds = DiffThresholds {
+            body_length_delta: 50,
+            timing_delta_ms: 200,
+            volatile_fields: vec!["server_seq".to_string()],
+        };
+
+        // Identical after dropping custom volatile field
+        let base = mk_probe(
+            "c1",
+            "member_a",
+            200,
+            50,
+            Some(json!({"ok": true, "server_seq": 1})),
+            "",
+        );
+        let same = mk_probe(
+            "c1",
+            "member_b",
+            200,
+            80,
+            Some(json!({"ok": true, "server_seq": 999})),
+            "",
+        );
+        assert!(!is_response_different(&base, &same, &thresholds).0);
+
+        // Status delta
+        let status_diff = mk_probe("c1", "anon", 401, 50, Some(json!({"ok": true})), "");
+        let (diff, reason) = is_response_different(&base, &status_diff, &thresholds);
+        assert!(diff);
+        assert!(reason.contains("status"));
+
+        // Canonical JSON diff
+        let json_diff = mk_probe("c1", "member_b", 200, 50, Some(json!({"ok": false})), "");
+        let (diff, reason) = is_response_different(&base, &json_diff, &thresholds);
+        assert!(diff);
+        assert!(reason.contains("JSON"));
+
+        // Body length delta
+        let mut len_diff = same.clone();
+        len_diff.body_bytes = 200;
+        let (diff, reason) = is_response_different(&base, &len_diff, &thresholds);
+        assert!(diff);
+        assert!(reason.contains("length"));
+
+        // Timing delta
+        let mut time_diff = same.clone();
+        time_diff.elapsed_ms = 500;
+        let (diff, reason) = is_response_different(&base, &time_diff, &thresholds);
+        assert!(diff);
+        assert!(reason.contains("timing"));
+    }
+
+    #[test]
+    fn exports_curl_without_secrets() {
+        let anon = mk_probe("c1", "anon", 200, 10, None, "");
+        let cmd_anon = export_curl(&anon);
+        assert!(cmd_anon.starts_with("curl "));
+        assert!(cmd_anon.contains("-X GET"));
+        assert!(cmd_anon.contains("'https://api.example.com/v1/resource'"));
+        assert!(!cmd_anon.contains("Authorization"));
+
+        let mut authed = mk_probe("c2", "member_a", 200, 10, None, "");
+        authed.method = "POST".to_string();
+        let cmd_auth = export_curl(&authed);
+        assert!(cmd_auth.contains("-X POST"));
+        assert!(cmd_auth.contains("-H \"Authorization: Bearer <TOKEN>\""));
+    }
+
+    #[test]
+    fn exports_valid_har_1_2() {
+        let mut p = mk_probe("c1", "member_a", 200, 42, Some(json!({"ok": true})), "");
+        p.body_bytes = 11;
+        let har = export_har(&[p]);
+        assert_eq!(har["log"]["version"], "1.2");
+        assert_eq!(har["log"]["creator"]["name"], "mashbox-surface");
+        let entries = har["log"]["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["request"]["method"], "GET");
+        assert_eq!(entries[0]["request"]["url"], "https://api.example.com/v1/resource");
+        assert_eq!(entries[0]["response"]["status"], 200);
+        assert_eq!(entries[0]["time"], 42);
+    }
+
+    #[test]
+    fn formats_enum_csv() {
+        use surface_core::EnumGroup;
+        let report = EnumReport {
+            base_url: "https://api.example.com".into(),
+            total_requests: 3,
+            groups: vec![
+                EnumGroup {
+                    status: 200,
+                    body_bytes: 128,
+                    content_type: "application/json".into(),
+                    count: 2,
+                    sample_paths: vec!["/v1/health".into(), "/v1/status".into()],
+                },
+                EnumGroup {
+                    status: 404,
+                    body_bytes: 24,
+                    content_type: "text/plain, charset=utf-8".into(),
+                    count: 1,
+                    sample_paths: vec!["/v1/missing".into()],
+                },
+            ],
+        };
+        let csv = format_enum_csv(&report);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines[0], "status,body_bytes,content_type,count,sample_paths");
+        assert_eq!(lines[1], "200,128,application/json,2,/v1/health; /v1/status");
+        assert_eq!(
+            lines[2],
+            "404,24,\"text/plain, charset=utf-8\",1,/v1/missing"
+        );
     }
 }

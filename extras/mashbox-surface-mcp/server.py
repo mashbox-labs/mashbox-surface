@@ -72,6 +72,8 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "bundle_report": {"type": "string", "description": "Bundle surface JSON path, analyze run_id, or 'latest'."},
                 "looper_db": {"type": "string", "description": "mashbox-looper SQLite DB path or 'default' (auto-detected if omitted)."},
+                "hosts": {"type": "array", "items": {"type": "string"}, "description": "Filter looper DB traffic to these hosts."},
+                "unexercised": {"type": "boolean", "description": "Return only bundle routes with zero live traffic."},
                 "har": {"type": "string", "description": "Path to HAR 1.2 capture file."},
                 "openapi": {"type": "string", "description": "Path to OpenAPI 3.x spec (JSON/YAML)."},
             },
@@ -85,12 +87,17 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "plan": {"type": "string", "description": "Path to probe plan JSON."},
+                "plan": {"type": "string", "description": "Probe plan path, analyze run_id, or 'latest'."},
                 "policy": {"type": "string", "description": "Path to policy.json (scope, headers, rate caps)."},
-                "allow_post": {"type": "boolean", "description": "Permit non-idempotent POST probes (default false)."},
-                "baseline_profile": {"type": "string", "description": "Reference role profile for verdict comparison."},
+                "allow_post": {"type": "boolean", "description": "Permit POST probes (default false)."},
+                "dry_run": {"type": "boolean", "description": "Print exact request bytes without sending."},
+                "repeat": {"type": "integer", "description": "Repeat N times for timing jitter stats."},
+                "variants": {"type": "boolean", "description": "Run JSON input variation matrix."},
+                "wordlist": {"type": "string", "description": "Optional wordlist path for enum mode (with base_url)."},
+                "base_url": {"type": "string", "description": "Base URL for wordlist enum mode."},
+                "baseline_profile": {"type": "string", "description": "Reference role profile for verdicts."},
             },
-            "required": ["plan", "policy"],
+            "required": ["policy"],
         },
         "annotations": {"readOnlyHint": False},
     },
@@ -131,7 +138,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["stats", "search", "runs", "export_markdown"],
+                    "enum": ["stats", "search", "runs", "export_markdown", "export_har", "export_curl"],
                 },
                 "query": {"type": "string", "description": "Search query or run ID for export."},
                 "limit": {"type": "integer", "description": "Max rows to return."},
@@ -332,8 +339,10 @@ def _handle_tool(daemon: SurfaceDaemon, name: str, args: dict[str, Any]) -> str:
         return json.dumps(daemon.call("reconcile", params), indent=2)
 
     if name == "ms_probe":
-        if not isinstance(params.get("plan"), str) or not isinstance(params.get("policy"), str):
-            raise ValueError("ms_probe requires string `plan` and `policy`")
+        if not isinstance(params.get("policy"), str):
+            raise ValueError("ms_probe requires string `policy`")
+        if not (isinstance(params.get("plan"), str) or (isinstance(params.get("wordlist"), str) and isinstance(params.get("base_url"), str))):
+            raise ValueError("ms_probe requires `plan` or (`wordlist` and `base_url`)")
         return json.dumps(daemon.call("probe", params), indent=2)
 
     if name == "ms_diff":
@@ -353,8 +362,8 @@ def _handle_tool(daemon: SurfaceDaemon, name: str, args: dict[str, Any]) -> str:
 
     if name == "ms_project":
         action = params.get("action")
-        if action not in ("stats", "search", "runs", "export_markdown"):
-            raise ValueError("ms_project requires `action` in ('stats', 'search', 'runs', 'export_markdown')")
+        if action not in ("stats", "search", "runs", "export_markdown", "export_har", "export_curl"):
+            raise ValueError("ms_project requires `action` in ('stats', 'search', 'runs', 'export_markdown', 'export_har', 'export_curl')")
         return json.dumps(daemon.call("project", params), indent=2)
 
     raise KeyError(

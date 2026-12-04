@@ -13,10 +13,13 @@ use surface_ast::{analyze_paths, generate_draft_plan};
 use surface_core::{
     AuthVerdict, BundleSurface, MatrixFinding, PlanFile, PolicyConfig, ProbeResult, RunReceipt,
 };
-use surface_diff::{diff_surfaces, evaluate_auth_matrix, format_markdown_summary, reconcile};
-use surface_probe::{execute_plan, ProbeOptions};
+use surface_diff::{
+    diff_surfaces, evaluate_auth_matrix, export_curl, export_har, format_enum_csv,
+    format_markdown_summary, reconcile,
+};
+use surface_probe::{execute_enum, execute_plan, ProbeOptions};
 use surface_store::{
-    import_har_paths, import_looper_db_paths, import_openapi_paths, SurfaceStore,
+    import_har_paths, import_looper_db_paths_filtered, import_openapi_paths, SurfaceStore,
 };
 
 #[derive(Parser)]
@@ -60,6 +63,12 @@ enum Commands {
         /// Optional mashbox-looper SQLite DB
         #[arg(long)]
         looper_db: Option<PathBuf>,
+        /// Filter mashbox-looper DB paths to these hostnames (comma-separated)
+        #[arg(long, value_delimiter = ',')]
+        hosts: Vec<String>,
+        /// Only output unexercised bundle routes (zero live traffic)
+        #[arg(long)]
+        unexercised: bool,
         /// Optional HAR 1.2 capture file
         #[arg(long)]
         har: Option<PathBuf>,
@@ -80,6 +89,15 @@ enum Commands {
         /// Enable POST requests (still blocked: PUT/PATCH/DELETE/CONNECT/TRACE)
         #[arg(long)]
         allow_post: bool,
+        /// Print exact request bytes without sending network traffic
+        #[arg(long)]
+        dry_run: bool,
+        /// Repeat each request N times and record timing jitter stats
+        #[arg(long, default_value_t = 1)]
+        repeat: usize,
+        /// Run input variation matrix on JSON bodies
+        #[arg(long)]
+        variants: bool,
         /// Per-request timeout in seconds
         #[arg(long, default_value_t = 15)]
         timeout: u64,
@@ -92,9 +110,29 @@ enum Commands {
         /// Optional Markdown summary output path
         #[arg(long)]
         markdown: Option<PathBuf>,
+        /// Optional HAR 1.2 export output path
+        #[arg(long)]
+        export_har: Option<PathBuf>,
         /// Optional RunReceipt JSON output path
         #[arg(long)]
         receipt: Option<PathBuf>,
+    },
+    /// Policy-rate-limited path/parameter enumeration from a wordlist
+    Enum {
+        /// Base HTTPS URL (must be allowlisted in policy.json)
+        base_url: String,
+        /// Wordlist file (one path per line)
+        #[arg(long)]
+        wordlist: PathBuf,
+        /// Policy JSON path
+        #[arg(long)]
+        policy: PathBuf,
+        /// Output CSV instead of JSON
+        #[arg(long)]
+        csv: bool,
+        /// Output file path (default: stdout)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
     },
     /// Diff two bundle surfaces (old vs new)
     Diff {
@@ -245,6 +283,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, String> {
         Commands::Reconcile {
             bundle_report,
             looper_db,
+            hosts,
+            unexercised,
             har,
             openapi,
             output,
@@ -252,7 +292,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, String> {
             let surface: BundleSurface = read_json_file(&bundle_report)?;
             let mut live_paths = Vec::new();
             if let Some(db) = looper_db {
-                live_paths.extend(import_looper_db_paths(&db).map_err(|e| e.to_string())?);
+                live_paths.extend(
+                    import_looper_db_paths_filtered(&db, &hosts).map_err(|e| e.to_string())?,
+                );
             }
             if let Some(h) = har {
                 live_paths.extend(import_har_paths(&h).map_err(|e| e.to_string())?);
@@ -263,7 +305,12 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, String> {
                 Vec::new()
             };
             let report = reconcile(&surface, &live_paths, &openapi_paths);
-            let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+            let text = if unexercised {
+                serde_json::to_string_pretty(&report.bundle_only_shadow)
+                    .map_err(|e| e.to_string())?
+            } else {
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            };
             write_output(output.as_deref(), &text)?;
             Ok(ExitCode::SUCCESS)
         }
@@ -271,10 +318,14 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, String> {
             plan,
             policy,
             allow_post,
+            dry_run,
+            repeat,
+            variants,
             timeout,
             baseline,
             output,
             markdown,
+            export_har: export_har_path,
             receipt,
         } => {
             let policy_bytes =
@@ -289,6 +340,9 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, String> {
             let opts = ProbeOptions {
                 allow_post,
                 timeout_secs: timeout,
+                dry_run,
+                repeat: repeat.max(1),
+                run_variants: variants,
             };
             let run_out = execute_plan(&plan_cfg, &policy_cfg, &opts)
                 .await
@@ -325,6 +379,11 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, String> {
                 let md = format_markdown_summary(&findings, None, None);
                 write_output(Some(&md_path), &md)?;
             }
+            if let Some(har_p) = export_har_path {
+                let har_val = export_har(&run_out.results);
+                let har_txt = serde_json::to_string_pretty(&har_val).map_err(|e| e.to_string())?;
+                write_output(Some(&har_p), &har_txt)?;
+            }
 
             let has_auth_leak = findings.iter().any(|f| {
                 matches!(
@@ -354,6 +413,33 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, String> {
             } else {
                 Ok(ExitCode::SUCCESS)
             }
+        }
+        Commands::Enum {
+            base_url,
+            wordlist,
+            policy,
+            csv,
+            output,
+        } => {
+            let policy_cfg: PolicyConfig = read_json_file(&policy)?;
+            let raw_words = std::fs::read_to_string(&wordlist)
+                .map_err(|e| format!("failed to read wordlist: {e}"))?;
+            let paths: Vec<String> = raw_words
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .collect();
+            let opts = ProbeOptions::default();
+            let report = execute_enum(&base_url, &paths, &policy_cfg, &opts)
+                .await
+                .map_err(|e| e.to_string())?;
+            let text = if csv {
+                format_enum_csv(&report)
+            } else {
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            };
+            write_output(output.as_deref(), &text)?;
+            Ok(ExitCode::SUCCESS)
         }
         Commands::Diff {
             old_surface,
@@ -600,6 +686,14 @@ async fn handle_daemon_op(
                 resolve_artifact_path(store, &runs_dir, raw_bundle, "surface", "")?;
             let surface: BundleSurface =
                 read_json_file(&bundle_path).map_err(|e| ("io_error", e))?;
+            let hosts: Vec<String> = params
+                .get("hosts")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let unexercised = params
+                .get("unexercised")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let mut live_paths = Vec::new();
             let har_param = params.get("har").and_then(|v| v.as_str());
             let looper_param = params.get("looper_db").and_then(|v| v.as_str());
@@ -613,12 +707,12 @@ async fn handle_daemon_op(
                     PathBuf::from(db)
                 };
                 live_paths.extend(
-                    import_looper_db_paths(&db_path)
+                    import_looper_db_paths_filtered(&db_path, &hosts)
                         .map_err(|e| ("import_error", e.to_string()))?,
                 );
             } else if har_param.is_none() {
                 if let Some(db_path) = default_looper_db_path() {
-                    if let Ok(paths) = import_looper_db_paths(&db_path) {
+                    if let Ok(paths) = import_looper_db_paths_filtered(&db_path, &hosts) {
                         live_paths.extend(paths);
                     }
                 }
@@ -634,20 +728,63 @@ async fn handle_daemon_op(
                 Vec::new()
             };
             let report = reconcile(&surface, &live_paths, &openapi_paths);
-            serde_json::to_value(report).map_err(|e| ("json_error", e.to_string()))
+            if unexercised {
+                Ok(json!({"unexercised": report.bundle_only_shadow}))
+            } else {
+                serde_json::to_value(report).map_err(|e| ("json_error", e.to_string()))
+            }
         }
         "probe" => {
+            let policy_path = params
+                .get("policy")
+                .and_then(|v| v.as_str())
+                .ok_or(("invalid_params", "policy path required".into()))?;
+            let policy_bytes = std::fs::read(policy_path).map_err(|e| ("io_error", e.to_string()))?;
+            let policy_cfg: PolicyConfig =
+                serde_json::from_slice(&policy_bytes).map_err(|e| ("policy_error", e.to_string()))?;
+
+            // Optional wordlist enumeration mode via ms_probe(wordlist=..., base_url=..., policy=...)
+            if let (Some(wl_path), Some(base_url)) = (
+                params.get("wordlist").and_then(|v| v.as_str()),
+                params.get("base_url").and_then(|v| v.as_str()),
+            ) {
+                let raw_words =
+                    std::fs::read_to_string(wl_path).map_err(|e| ("io_error", e.to_string()))?;
+                let paths: Vec<String> = raw_words
+                    .lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .collect();
+                let opts = ProbeOptions {
+                    dry_run: params.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false),
+                    ..ProbeOptions::default()
+                };
+                let report = execute_enum(base_url, &paths, &policy_cfg, &opts)
+                    .await
+                    .map_err(|e| ("probe_error", e.to_string()))?;
+                return serde_json::to_value(report).map_err(|e| ("json_error", e.to_string()));
+            }
+
             let raw_plan = params
                 .get("plan")
                 .and_then(|v| v.as_str())
                 .ok_or(("invalid_params", "plan path or run_id required".into()))?;
             let plan_path = resolve_artifact_path(store, &runs_dir, raw_plan, "surface", "-plan")?;
-            let policy_path = params
-                .get("policy")
-                .and_then(|v| v.as_str())
-                .ok_or(("invalid_params", "policy path required".into()))?;
             let allow_post = params
                 .get("allow_post")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let dry_run = params
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let repeat = params
+                .get("repeat")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1)
+                .max(1) as usize;
+            let run_variants = params
+                .get("variants")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let baseline = params
@@ -655,16 +792,16 @@ async fn handle_daemon_op(
                 .and_then(|v| v.as_str())
                 .unwrap_or("member_a");
 
-            let policy_bytes = std::fs::read(policy_path).map_err(|e| ("io_error", e.to_string()))?;
             let plan_bytes = std::fs::read(&plan_path).map_err(|e| ("io_error", e.to_string()))?;
-            let policy_cfg: PolicyConfig =
-                serde_json::from_slice(&policy_bytes).map_err(|e| ("policy_error", e.to_string()))?;
             let plan_cfg: PlanFile =
                 serde_json::from_slice(&plan_bytes).map_err(|e| ("plan_error", e.to_string()))?;
 
             let opts = ProbeOptions {
                 allow_post,
                 timeout_secs: 15,
+                dry_run,
+                repeat,
+                run_variants,
             };
             let run_out = execute_plan(&plan_cfg, &policy_cfg, &opts)
                 .await
@@ -694,6 +831,8 @@ async fn handle_daemon_op(
                 "total_requests": run_out.total_requests,
                 "results": run_out.results,
                 "findings": findings,
+                "timing_stats": run_out.timing_stats,
+                "variant_diffs": run_out.variant_diffs,
                 "receipt": receipt
             }))
         }
@@ -713,7 +852,10 @@ async fn handle_daemon_op(
             if let Some(run_id) = params.get("run_id").and_then(|v| v.as_str()) {
                 let runs = store.list_runs(50).map_err(|e| ("store_error", e.to_string()))?;
                 let matched = runs.into_iter().find(|r| r.run_id == run_id);
-                return Ok(json!({"run_id": run_id, "run": matched, "verdicts": []}));
+                let verdicts = store
+                    .get_run_findings(run_id)
+                    .map_err(|e| ("store_error", e.to_string()))?;
+                return Ok(json!({"run_id": run_id, "run": matched, "verdicts": verdicts}));
             }
             Err(("invalid_params", "provide old_surface+new_surface or run_id".into()))
         }
@@ -786,6 +928,22 @@ async fn handle_daemon_op(
                     serde_json::to_value(runs).map_err(|e| ("json_error", e.to_string()))
                 }
                 "export_markdown" => {
+                    if let Some(run_id) = params.get("query").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        let findings = store
+                            .get_run_findings(run_id)
+                            .map_err(|e| ("store_error", e.to_string()))?;
+                        let results = store
+                            .get_run_results(run_id)
+                            .map_err(|e| ("store_error", e.to_string()))?;
+                        let mut md = format_markdown_summary(&findings, None, None);
+                        if !results.is_empty() {
+                            md.push_str(&format!("\n## Probed Cases ({run_id})\n\n"));
+                            for r in &results {
+                                md.push_str(&format!("- `{}` [{}] `{}` -> {} ({}B, {}ms)\n", r.case_name, r.profile, r.url, r.status, r.body_bytes, r.elapsed_ms));
+                            }
+                        }
+                        return Ok(json!({"run_id": run_id, "markdown": md}));
+                    }
                     let s = store.stats().map_err(|e| ("store_error", e.to_string()))?;
                     let runs = store.list_runs(limit).map_err(|e| ("store_error", e.to_string()))?;
                     let mut md = format!(
@@ -799,6 +957,27 @@ async fn handle_daemon_op(
                         }
                     }
                     Ok(json!({"markdown": md}))
+                }
+                "export_har" => {
+                    let run_id = params
+                        .get("query")
+                        .and_then(|v| v.as_str())
+                        .ok_or(("invalid_params", "query (run_id) required for export_har".into()))?;
+                    let results = store
+                        .get_run_results(run_id)
+                        .map_err(|e| ("store_error", e.to_string()))?;
+                    Ok(export_har(&results))
+                }
+                "export_curl" => {
+                    let run_id = params
+                        .get("query")
+                        .and_then(|v| v.as_str())
+                        .ok_or(("invalid_params", "query (run_id) required for export_curl".into()))?;
+                    let results = store
+                        .get_run_results(run_id)
+                        .map_err(|e| ("store_error", e.to_string()))?;
+                    let cmds: Vec<String> = results.iter().map(export_curl).collect();
+                    Ok(json!({"run_id": run_id, "curls": cmds}))
                 }
                 _ => Err(("invalid_params", format!("unknown project action: {action}"))),
             }

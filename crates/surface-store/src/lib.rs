@@ -307,6 +307,7 @@ impl SurfaceStore {
                 auth_headers,
                 source_file,
                 original_source,
+                call_site: None,
                 confidence,
             });
         }
@@ -354,6 +355,42 @@ impl SurfaceStore {
             findings: count("findings")?,
             receipts: count("receipts")?,
         })
+    }
+
+    pub fn get_run_results(&self, run_id: &str) -> Result<Vec<ProbeResult>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT payload_json FROM probe_results WHERE run_id = ?1 ORDER BY id ASC")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![run_id], |row| row.get::<_, String>(0))
+            .map_err(db_err)?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let payload = row.map_err(db_err)?;
+            let item: ProbeResult = serde_json::from_str(&payload)?;
+            out.push(item);
+        }
+        Ok(out)
+    }
+
+    pub fn get_run_findings(&self, run_id: &str) -> Result<Vec<MatrixFinding>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT payload_json FROM findings WHERE run_id = ?1 ORDER BY id ASC")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![run_id], |row| row.get::<_, String>(0))
+            .map_err(db_err)?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let payload = row.map_err(db_err)?;
+            let item: MatrixFinding = serde_json::from_str(&payload)?;
+            out.push(item);
+        }
+        Ok(out)
     }
 }
 
@@ -416,6 +453,73 @@ pub fn import_looper_db_paths(path: &Path) -> Result<Vec<String>> {
         let raw = row.map_err(db_err)?;
         if let Some(p) = extract_path_from_url_or_path(&raw) {
             out.insert(p);
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
+fn host_matches_filter(host: &str, allowed_hosts: &[String]) -> bool {
+    let host_lower = host.trim().to_ascii_lowercase();
+    allowed_hosts.iter().any(|allowed| {
+        let a = allowed.trim().trim_start_matches('.').to_ascii_lowercase();
+        if a.is_empty() {
+            return false;
+        }
+        host_lower == a || host_lower.ends_with(&format!(".{a}"))
+    })
+}
+
+/// Reads paths from `exchanges` in a `mashbox-looper` SQLite DB, optionally filtering by host.
+/// If `hosts` is empty, behaves like `import_looper_db_paths`.
+/// If `hosts` is non-empty, only returns paths whose URL host matches one of `hosts`
+/// (case-insensitive, exact or subdomain match).
+pub fn import_looper_db_paths_filtered(path: &Path, hosts: &[String]) -> Result<Vec<String>> {
+    if hosts.is_empty() {
+        return import_looper_db_paths(path);
+    }
+
+    let conn =
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(db_err)?;
+
+    let table_exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='exchanges')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+    if !table_exists {
+        return Ok(Vec::new());
+    }
+
+    let mut cols_stmt = conn.prepare("PRAGMA table_info(exchanges)").map_err(db_err)?;
+    let cols: BTreeSet<String> = cols_stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(db_err)?
+        .filter_map(|r| r.ok())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+
+    if !cols.contains("url") {
+        return Ok(Vec::new());
+    }
+
+    let mut stmt = conn
+        .prepare("SELECT url FROM exchanges WHERE url IS NOT NULL")
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(db_err)?;
+
+    let mut out = BTreeSet::new();
+    for row in rows {
+        let raw = row.map_err(db_err)?;
+        if let Ok(u) = Url::parse(raw.trim()) {
+            if let Some(h) = u.host_str() {
+                if host_matches_filter(h, hosts) {
+                    out.insert(u.path().to_string());
+                }
+            }
         }
     }
     Ok(out.into_iter().collect())
@@ -492,6 +596,7 @@ mod tests {
                     auth_headers: vec!["Authorization".into()],
                     source_file: "admin.js".into(),
                     original_source: None,
+                    call_site: None,
                     confidence: "ast".into(),
                 },
                 DiscoveredEndpoint {
@@ -503,6 +608,7 @@ mod tests {
                     auth_headers: vec![],
                     source_file: "billing.js".into(),
                     original_source: None,
+                    call_site: None,
                     confidence: "ast".into(),
                 },
             ],
@@ -627,5 +733,119 @@ mod tests {
         let paths = import_openapi_paths(&oa_path).unwrap();
         assert_eq!(paths, vec!["/v1/health", "/v1/users/{id}"]);
         let _ = std::fs::remove_file(&oa_path);
+    }
+
+    #[test]
+    fn imports_looper_db_paths_filtered_by_host() {
+        let db_path = temp_path("looper_filtered.sqlite");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE exchanges (id INTEGER PRIMARY KEY, url TEXT);
+                 INSERT INTO exchanges (url) VALUES ('https://api.example.com/v1/orders/42');
+                 INSERT INTO exchanges (url) VALUES ('https://sub.api.example.com/v1/sub');
+                 INSERT INTO exchanges (url) VALUES ('https://EXAMPLE.COM/v1/root');
+                 INSERT INTO exchanges (url) VALUES ('https://other.org/v1/ignore');
+                 INSERT INTO exchanges (url) VALUES ('https://notexample.com/v1/ignore2');",
+            )
+            .unwrap();
+        }
+
+        // Empty hosts returns all paths
+        let all = import_looper_db_paths_filtered(&db_path, &[]).unwrap();
+        assert_eq!(
+            all,
+            vec![
+                "/v1/ignore",
+                "/v1/ignore2",
+                "/v1/orders/42",
+                "/v1/root",
+                "/v1/sub"
+            ]
+        );
+
+        // Exact + subdomain match (case-insensitive)
+        let filtered =
+            import_looper_db_paths_filtered(&db_path, &["example.com".to_string()]).unwrap();
+        assert_eq!(filtered, vec!["/v1/orders/42", "/v1/root", "/v1/sub"]);
+
+        // More specific host filter
+        let api_only =
+            import_looper_db_paths_filtered(&db_path, &["API.EXAMPLE.COM".to_string()]).unwrap();
+        assert_eq!(api_only, vec!["/v1/orders/42", "/v1/sub"]);
+
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn gets_run_results_and_findings_by_run_id() {
+        let db_path = temp_path("run_queries.sqlite");
+        let store = SurfaceStore::open(&db_path).unwrap();
+
+        let p1 = ProbeResult {
+            case_name: "me".into(),
+            profile: "member_a".into(),
+            method: "GET".into(),
+            url: "https://api.example.com/v1/me".into(),
+            status: 200,
+            content_type: "application/json".into(),
+            body_bytes: 12,
+            elapsed_ms: 15,
+            redirects: vec![],
+            set_cookie_names: vec![],
+            body_preview: "{\"id\":1}".into(),
+            body_json: Some(json!({"id": 1})),
+            error: String::new(),
+        };
+        let p2 = ProbeResult {
+            case_name: "other_run".into(),
+            profile: "anon".into(),
+            method: "GET".into(),
+            url: "https://api.example.com/v1/other".into(),
+            status: 401,
+            content_type: "application/json".into(),
+            body_bytes: 2,
+            elapsed_ms: 5,
+            redirects: vec![],
+            set_cookie_names: vec![],
+            body_preview: "{}".into(),
+            body_json: Some(json!({})),
+            error: String::new(),
+        };
+        store.save_probe_run("run-a", &[p1]).unwrap();
+        store.save_probe_run("run-b", &[p2]).unwrap();
+
+        let f1 = MatrixFinding {
+            case_name: "me".into(),
+            baseline_profile: "member_a".into(),
+            compared_profile: "anon".into(),
+            verdict: AuthVerdict::DeniedClean,
+            baseline_status: 200,
+            compared_status: 401,
+            detail: "cleanly denied".into(),
+            extra_keys: vec![],
+            missing_keys: vec![],
+        };
+        store.save_findings("run-a", &[f1]).unwrap();
+
+        let res_a = store.get_run_results("run-a").unwrap();
+        assert_eq!(res_a.len(), 1);
+        assert_eq!(res_a[0].case_name, "me");
+        assert_eq!(res_a[0].status, 200);
+
+        let res_b = store.get_run_results("run-b").unwrap();
+        assert_eq!(res_b.len(), 1);
+        assert_eq!(res_b[0].case_name, "other_run");
+
+        let find_a = store.get_run_findings("run-a").unwrap();
+        assert_eq!(find_a.len(), 1);
+        assert_eq!(find_a[0].verdict, AuthVerdict::DeniedClean);
+
+        let find_b = store.get_run_findings("run-b").unwrap();
+        assert!(find_b.is_empty());
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("sqlite-shm"));
     }
 }
