@@ -70,8 +70,8 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "bundle_report": {"type": "string", "description": "Path to bundle surface report JSON."},
-                "looper_db": {"type": "string", "description": "Path to mashbox-looper SQLite DB."},
+                "bundle_report": {"type": "string", "description": "Bundle surface JSON path, analyze run_id, or 'latest'."},
+                "looper_db": {"type": "string", "description": "mashbox-looper SQLite DB path or 'default' (auto-detected if omitted)."},
                 "har": {"type": "string", "description": "Path to HAR 1.2 capture file."},
                 "openapi": {"type": "string", "description": "Path to OpenAPI 3.x spec (JSON/YAML)."},
             },

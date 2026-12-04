@@ -471,7 +471,7 @@ async fn run_daemon(project: &Path) -> Result<(), String> {
             }
         };
 
-        let resp = match handle_daemon_op(&store, &req.op, &req.params).await {
+        let resp = match handle_daemon_op(&store, project, &req.op, &req.params).await {
             Ok(result) => json!({"id": req.id, "ok": true, "result": result}),
             Err((code, msg)) => {
                 json!({"id": req.id, "ok": false, "error": {"code": code, "message": msg}})
@@ -485,11 +485,71 @@ async fn run_daemon(project: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn runs_dir_for(project: &Path) -> PathBuf {
+    let base = project.parent().unwrap_or_else(|| Path::new("."));
+    let dir = base.join("runs");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn default_looper_db_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let p = PathBuf::from(home).join(".local/share/mashbox-looper/default.db");
+    if p.is_file() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+/// Resolves a file path, a `run_id` (e.g. `analyze-...` / `probe-...`), or `"latest"`
+/// into an artifact path under `<project_dir>/runs/`.
+fn resolve_artifact_path(
+    store: &SurfaceStore,
+    runs_dir: &Path,
+    raw: &str,
+    expected_kind: &str,
+    suffix: &str,
+) -> Result<PathBuf, (&'static str, String)> {
+    let direct = PathBuf::from(raw);
+    if direct.is_file() {
+        return Ok(direct);
+    }
+    let target_id = if raw == "latest" {
+        let runs = store
+            .list_runs(50)
+            .map_err(|e| ("store_error", e.to_string()))?;
+        runs.into_iter()
+            .find(|r| r.kind == expected_kind)
+            .map(|r| r.run_id)
+            .ok_or((
+                "not_found",
+                format!("no previous '{expected_kind}' run found in project store"),
+            ))?
+    } else {
+        raw.to_string()
+    };
+    let candidate = runs_dir.join(format!("{target_id}{suffix}.json"));
+    if candidate.is_file() {
+        return Ok(candidate);
+    }
+    Err((
+        "io_error",
+        format!(
+            "artifact not found for '{raw}' (checked {} and {})",
+            direct.display(),
+            candidate.display()
+        ),
+    ))
+}
+
 async fn handle_daemon_op(
     store: &SurfaceStore,
+    project: &Path,
     op: &str,
     params: &Value,
 ) -> Result<Value, (&'static str, String)> {
+    let runs_dir = runs_dir_for(project);
     match op {
         "analyze" => {
             let paths: Vec<String> = params
@@ -500,8 +560,16 @@ async fn handle_daemon_op(
             let surface = analyze_paths(&expanded).map_err(|e| ("analyze_error", e.to_string()))?;
             let run_id = new_run_id("analyze");
             let _ = store.save_surface(&run_id, &surface);
+
+            let surface_path = runs_dir.join(format!("{run_id}.json"));
+            if let Ok(txt) = serde_json::to_string_pretty(&surface) {
+                let _ = std::fs::write(&surface_path, txt);
+            }
+
             let mut out = json!({
                 "run_id": run_id,
+                "surface_path": surface_path.to_string_lossy(),
+                "endpoint_count": surface.endpoints.len(),
                 "surface": surface
             });
             if let Some(base_url) = params.get("base_url").and_then(|v| v.as_str()) {
@@ -514,24 +582,48 @@ async fn handle_daemon_op(
                     base_url,
                     &profiles,
                 );
+                let plan_path = runs_dir.join(format!("{run_id}-plan.json"));
+                if let Ok(txt) = serde_json::to_string_pretty(&draft) {
+                    let _ = std::fs::write(&plan_path, txt);
+                }
+                out["draft_plan_path"] = json!(plan_path.to_string_lossy());
                 out["draft_plan"] = serde_json::to_value(draft).unwrap();
             }
             Ok(out)
         }
         "reconcile" => {
-            let bundle_path = params
+            let raw_bundle = params
                 .get("bundle_report")
                 .and_then(|v| v.as_str())
-                .ok_or(("invalid_params", "bundle_report required".into()))?;
+                .unwrap_or("latest");
+            let bundle_path =
+                resolve_artifact_path(store, &runs_dir, raw_bundle, "surface", "")?;
             let surface: BundleSurface =
-                read_json_file(Path::new(bundle_path)).map_err(|e| ("io_error", e))?;
+                read_json_file(&bundle_path).map_err(|e| ("io_error", e))?;
             let mut live_paths = Vec::new();
-            if let Some(db) = params.get("looper_db").and_then(|v| v.as_str()) {
+            let har_param = params.get("har").and_then(|v| v.as_str());
+            let looper_param = params.get("looper_db").and_then(|v| v.as_str());
+            if let Some(db) = looper_param {
+                let db_path = if db == "default" {
+                    default_looper_db_path().ok_or((
+                        "io_error",
+                        "default mashbox-looper DB not found at ~/.local/share/mashbox-looper/default.db".into(),
+                    ))?
+                } else {
+                    PathBuf::from(db)
+                };
                 live_paths.extend(
-                    import_looper_db_paths(Path::new(db)).map_err(|e| ("import_error", e.to_string()))?,
+                    import_looper_db_paths(&db_path)
+                        .map_err(|e| ("import_error", e.to_string()))?,
                 );
+            } else if har_param.is_none() {
+                if let Some(db_path) = default_looper_db_path() {
+                    if let Ok(paths) = import_looper_db_paths(&db_path) {
+                        live_paths.extend(paths);
+                    }
+                }
             }
-            if let Some(har) = params.get("har").and_then(|v| v.as_str()) {
+            if let Some(har) = har_param {
                 live_paths.extend(
                     import_har_paths(Path::new(har)).map_err(|e| ("import_error", e.to_string()))?,
                 );
@@ -545,10 +637,11 @@ async fn handle_daemon_op(
             serde_json::to_value(report).map_err(|e| ("json_error", e.to_string()))
         }
         "probe" => {
-            let plan_path = params
+            let raw_plan = params
                 .get("plan")
                 .and_then(|v| v.as_str())
-                .ok_or(("invalid_params", "plan path required".into()))?;
+                .ok_or(("invalid_params", "plan path or run_id required".into()))?;
+            let plan_path = resolve_artifact_path(store, &runs_dir, raw_plan, "surface", "-plan")?;
             let policy_path = params
                 .get("policy")
                 .and_then(|v| v.as_str())
@@ -563,7 +656,7 @@ async fn handle_daemon_op(
                 .unwrap_or("member_a");
 
             let policy_bytes = std::fs::read(policy_path).map_err(|e| ("io_error", e.to_string()))?;
-            let plan_bytes = std::fs::read(plan_path).map_err(|e| ("io_error", e.to_string()))?;
+            let plan_bytes = std::fs::read(&plan_path).map_err(|e| ("io_error", e.to_string()))?;
             let policy_cfg: PolicyConfig =
                 serde_json::from_slice(&policy_bytes).map_err(|e| ("policy_error", e.to_string()))?;
             let plan_cfg: PlanFile =
@@ -590,8 +683,14 @@ async fn handle_daemon_op(
             let _ = store.save_findings(&run_id, &findings);
             let _ = store.save_receipt(&run_id, &receipt);
 
+            let receipt_path = runs_dir.join(format!("{run_id}-receipt.json"));
+            if let Ok(txt) = serde_json::to_string_pretty(&receipt) {
+                let _ = std::fs::write(&receipt_path, txt);
+            }
+
             Ok(json!({
                 "run_id": run_id,
+                "receipt_path": receipt_path.to_string_lossy(),
                 "total_requests": run_out.total_requests,
                 "results": run_out.results,
                 "findings": findings,
@@ -599,14 +698,14 @@ async fn handle_daemon_op(
             }))
         }
         "diff" => {
-            if let (Some(old_p), Some(new_p)) = (
+            if let (Some(old_raw), Some(new_raw)) = (
                 params.get("old_surface").and_then(|v| v.as_str()),
                 params.get("new_surface").and_then(|v| v.as_str()),
             ) {
-                let old: BundleSurface =
-                    read_json_file(Path::new(old_p)).map_err(|e| ("io_error", e))?;
-                let new: BundleSurface =
-                    read_json_file(Path::new(new_p)).map_err(|e| ("io_error", e))?;
+                let old_p = resolve_artifact_path(store, &runs_dir, old_raw, "surface", "")?;
+                let new_p = resolve_artifact_path(store, &runs_dir, new_raw, "surface", "")?;
+                let old: BundleSurface = read_json_file(&old_p).map_err(|e| ("io_error", e))?;
+                let new: BundleSurface = read_json_file(&new_p).map_err(|e| ("io_error", e))?;
                 let diff = diff_surfaces(&old, &new);
                 let md = format_markdown_summary(&[], Some(&diff), None);
                 return Ok(json!({"diff": diff, "markdown": md}));
@@ -614,7 +713,7 @@ async fn handle_daemon_op(
             if let Some(run_id) = params.get("run_id").and_then(|v| v.as_str()) {
                 let runs = store.list_runs(50).map_err(|e| ("store_error", e.to_string()))?;
                 let matched = runs.into_iter().find(|r| r.run_id == run_id);
-                return Ok(json!({"run_id": run_id, "run": matched}));
+                return Ok(json!({"run_id": run_id, "run": matched, "verdicts": []}));
             }
             Err(("invalid_params", "provide old_surface+new_surface or run_id".into()))
         }
@@ -626,7 +725,7 @@ async fn handle_daemon_op(
             let path = params
                 .get("path")
                 .and_then(|v| v.as_str())
-                .ok_or(("invalid_params", "path required".into()))?;
+                .ok_or(("invalid_params", "path or run_id required".into()))?;
             match action {
                 "validate" => {
                     let cfg: PolicyConfig =
@@ -641,8 +740,9 @@ async fn handle_daemon_op(
                     }))
                 }
                 "verify_receipt" => {
-                    let raw: Value =
-                        read_json_file(Path::new(path)).map_err(|e| ("io_error", e))?;
+                    let resolved =
+                        resolve_artifact_path(store, &runs_dir, path, "probe", "-receipt")?;
+                    let raw: Value = read_json_file(&resolved).map_err(|e| ("io_error", e))?;
                     let rcpt_val = raw.get("receipt").cloned().unwrap_or(raw);
                     let rcpt: RunReceipt = serde_json::from_value(rcpt_val)
                         .map_err(|e| ("invalid_receipt", e.to_string()))?;
